@@ -13,6 +13,7 @@ app.get('/', (_, res) => res.send('API running'));
 for (const [path, file] of [['auth', 'auth'], ['posts', 'posts'], ['users', 'users'], ['messages', 'messages'], ['stories', 'stories'], ['me', 'activity']])
   app.use('/api/' + path, require('./routes/' + file));
 app.use((err, req, res, next) => { console.error(err); res.status(500).json({ error: 'Server error' }); });
+console.log("MongoDB variable detected:", !!process.env.MONGODB_URI);
 mongoose.connect(process.env.MONGODB_URI)
   .then(() => app.listen(process.env.PORT || 5000, () => console.log('Server up')))
   .catch(e => { console.error(e); process.exit(1); });
