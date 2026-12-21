@@ -1,0 +1,75 @@
+// End-to-end API test. Start the server with DEV_OTP=true, then run: npm run smoke
+const B = process.env.BASE || 'http://localhost:5000/api', run = Date.now().toString(36);
+const call = async (p, method = 'GET', body, tok) => {
+  const r = await fetch(B + p, { method, headers: { 'Content-Type': 'application/json', ...(tok && { Authorization: 'Bearer ' + tok }) }, body: body && JSON.stringify(body) });
+  return { s: r.status, d: await r.json().catch(() => ({})) };
+};
+let fails = 0;
+const ok = (name, c) => { if (!c) fails++; console.log((c ? '✅ ' : '❌ ') + name); };
+async function signup(tag, username = `${tag}_${run}`, password = 'password123') {
+  const email = `${tag}_${run}@test.com`;
+  const o = await call('/auth/signup', 'POST', { email, username, password });
+  if (o.s !== 200) return { email, username, first: o.s };
+  const v = await call('/auth/verify', 'POST', { email, otp: o.d.devOtp });
+  return { email, username, tok: v.d.token, first: o.s, status: v.s };
+}
+const IMG = 'data:image/png;base64,iVBORw0KGgo=';
+(async () => {
+  const a = await signup('alice'), b = await signup('bob'), e = await signup('erin');
+  ok('signup: email+username+password together, then code', a.status === 200 && b.status === 200 && e.status === 200);
+  ok('same email cannot sign up twice', (await signup('alice')).first === 409);
+  ok('username must be unique', (await signup('carol', a.username)).first === 409);
+  ok('short password rejected', (await signup('dan', undefined, 'abc')).first === 400);
+  const w = await call('/auth/signup', 'POST', { email: `dave_${run}@test.com`, username: `dave_${run}`, password: 'password123' });
+  ok('wrong code rejected', (await call('/auth/verify', 'POST', { email: `dave_${run}@test.com`, otp: '000000' })).s === 400 && !!w.d.devOtp);
+  ok('login works', (await call('/auth/login', 'POST', { email: a.email, password: 'password123' })).s === 200);
+  ok('wrong password rejected', (await call('/auth/login', 'POST', { email: a.email, password: 'nope' })).s === 401);
+  const f = await call('/auth/forgot', 'POST', { email: a.email });
+  ok('forgot + reset password', (await call('/auth/reset', 'POST', { email: a.email, otp: f.d.devOtp, password: 'newpass1234' })).s === 200
+    && (await call('/auth/login', 'POST', { email: a.email, password: 'newpass1234' })).s === 200);
+  ok('empty post rejected', (await call('/posts', 'POST', { text: '  ' }, a.tok)).s === 400);
+  const post = (await call('/posts', 'POST', { text: 'hello from alice' }, a.tok)).d;
+  ok('text post', !!post.id);
+  ok('image-only post', (await call('/posts', 'POST', { image: IMG }, a.tok)).s === 200);
+  ok('public feed shows post', (await call('/posts/feed')).d.posts.some(p => p.id === post.id));
+  ok('anonymous like rejected', (await call(`/posts/${post.id}/like`, 'POST')).s === 401);
+  ok('public follow works', (await call(`/users/${a.username}/follow`, 'POST', null, b.tok)).d.state === 'following');
+  const liked = (await call(`/posts/${post.id}/like`, 'POST', null, b.tok)).d;
+  ok('like count + username saved', liked.likeCount === 1 && liked.likedBy.includes(b.username));
+  const cm = (await call(`/posts/${post.id}/comments`, 'POST', { text: 'nice' }, b.tok)).d;
+  ok('comment count + username saved', cm.commentCount === 1 && cm.comments[0].username === b.username);
+  ok('owner gets like/comment/follow notifications', (await call('/me/counts', 'GET', null, a.tok)).d.notifications >= 3);
+  const nl = (await call('/me/notifications', 'GET', null, a.tok)).d;
+  ok('notification list names the people', ['like', 'comment', 'follow'].every(t => nl.some(n => n.type === t && n.from === b.username)));
+  ok('notifications marked read after opening', (await call('/me/counts', 'GET', null, a.tok)).d.notifications === 0);
+  ok('unlike works', (await call(`/posts/${post.id}/like`, 'POST', null, b.tok)).d.likeCount === 0);
+  const p1 = (await call('/posts/feed')).d;
+  ok('pagination returns cursor', p1.posts.length <= 10 && (!p1.hasMore || !!p1.nextCursor));
+  ok('story upload', (await call('/stories', 'POST', { media: IMG }, a.tok)).s === 200);
+  ok('follower sees story ring', (await call('/stories', 'GET', null, b.tok)).d.some(s => s.username === a.username));
+  ok('story opens', (await call(`/stories/user/${a.username}`, 'GET', null, b.tok)).d.length === 1);
+  ok('send message', (await call(`/messages/to/${a.username}`, 'POST', { text: 'hey!' }, b.tok)).s === 200);
+  const cv = (await call('/messages/conversations', 'GET', null, a.tok)).d;
+  ok('inbox shows unread', cv[0]?.username === b.username && cv[0].unread === 1);
+  ok('chat thread loads and marks seen', (await call(`/messages/with/${b.username}`, 'GET', null, a.tok)).d.messages.length === 1 && (await call('/me/counts', 'GET', null, a.tok)).d.messages === 0);
+  const p2 = (await call('/posts', 'POST', { text: 'to edit' }, a.tok)).d;
+  ok('edit own post', (await call(`/posts/${p2.id}`, 'PATCH', { text: 'edited text' }, a.tok)).d.text === 'edited text');
+  ok("cannot edit someone else's post", (await call(`/posts/${p2.id}`, 'PATCH', { text: 'hack' }, b.tok)).s === 403);
+  const cid = cm.comments[0].id;
+  ok('reply to a comment', (await call(`/posts/${post.id}/comments`, 'POST', { text: 'thanks!', parent: cid }, a.tok)).d.comments.some(c => c.parent === cid && c.username === a.username));
+  ok('like a comment', (await call(`/posts/${post.id}/comments/${cid}/like`, 'POST', null, a.tok)).d.comments.find(c => c.id === cid).likeCount === 1);
+  ok('comment author notified of reply', (await call('/me/notifications', 'GET', null, b.tok)).d.some(n => n.type === 'reply' && n.from === a.username));
+  ok('profile bio + photo saved', (await call('/users/me', 'PATCH', { bio: 'hello world', avatar: IMG }, a.tok)).s === 200 && (await call(`/users/${a.username}`, 'GET', null, b.tok)).d.bio === 'hello world');
+  ok('delete own post', (await call(`/posts/${p2.id}`, 'DELETE', null, a.tok)).s === 200 && (await call(`/posts/${p2.id}`)).s === 404);
+  await call('/users/me/privacy', 'PATCH', { isPublic: false }, a.tok);
+  ok('private account hidden from public feed', !(await call('/posts/feed')).d.posts.some(p => p.id === post.id));
+  ok('stranger blocked from private post', (await call(`/posts/${post.id}`, 'GET', null, e.tok)).s === 403);
+  ok('existing follower keeps access', (await call(`/posts/${post.id}`, 'GET', null, b.tok)).s === 200);
+  ok('follow on private = request', (await call(`/users/${a.username}/follow`, 'POST', null, e.tok)).d.state === 'requested');
+  ok('still blocked until accepted', (await call(`/posts/${post.id}`, 'GET', null, e.tok)).s === 403);
+  ok('owner sees pending request', (await call('/me/notifications', 'GET', null, a.tok)).d.some(n => n.type === 'request' && n.from === e.username && n.pending));
+  await call(`/users/requests/${e.username}/accept`, 'POST', null, a.tok);
+  ok('accepted follower can see', (await call(`/posts/${post.id}`, 'GET', null, e.tok)).s === 200);
+  console.log(fails ? `\n${fails} test(s) failed` : '\nAll tests passed 🎉');
+  process.exit(fails ? 1 : 0);
+})();
